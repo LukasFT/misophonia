@@ -821,8 +821,16 @@ def sample_level_model_comparison(
     # Wilcoxon Signed-Rank Test
     t_stat, p_value = stats.wilcoxon(scores_1, scores_2)
 
+    # Effect size
+    differences = scores_1 - scores_2
+    non_zero = differences[differences != 0]
+    z_score = stats.norm.ppf(1 - p_value / 2)  # Two-tailed test
+    effect_size = z_score / np.sqrt(len(non_zero)) if len(non_zero) > 0 else 0
+
     eliot.log_message(
-        (f"Paired Wilcoxon Signed-Rank Test: t={t_stat:.6f}, p={p_value:.6g}, n={len(common_ids)}"),
+        (
+            f"Paired Wilcoxon Signed-Rank Test: t={t_stat:.6f}, p={p_value:.6g}, effect_size={effect_size:.6f}, n={len(common_ids)}"
+        ),
         level="info",
     )
 
@@ -893,7 +901,7 @@ def eval_sh_baseline(
                     device=inputs["label_vector"].device,
                     dtype=inputs["label_vector"].dtype,
                 )
-                label_vector[7] = 1 # Found that the 7th index corresponds to "typing" in their label vector
+                label_vector[7] = 1  # Found that the 7th index corresponds to "typing" in their label vector
 
                 adapted_batch["inputs"]["label_vector"] = label_vector.unsqueeze(0)
                 adapted_batch["metadata"][0]["fg_categories"] = [f"typing"]
