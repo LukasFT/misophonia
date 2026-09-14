@@ -907,6 +907,11 @@ def eval_sh_baseline(
                 adapted_batch["inputs"]["label_vector"] = label_vector.unsqueeze(0)
                 adapted_batch["metadata"][0]["fg_categories"] = [f"typing"]
 
+                # swap order of left and right channels
+                adapted_batch["inputs"]["mix"] = adapted_batch["inputs"]["mix"][:, [1, 0], :]
+                adapted_batch["inputs"]["clean_mix"] = adapted_batch["inputs"]["clean_mix"][:, [1, 0], :]
+                adapted_batch["inputs"]["isolated_trigger"] = adapted_batch["inputs"]["isolated_trigger"][:, [1, 0], :]
+
                 yield adapted_batch
 
     adapted_split_loader = make_adapted_split_loader(split_loader)
