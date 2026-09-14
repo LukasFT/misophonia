@@ -909,8 +909,8 @@ def eval_sh_baseline(
 
                 # swap order of left and right channels
                 adapted_batch["inputs"]["mix"] = adapted_batch["inputs"]["mix"][:, [1, 0], :]
-                adapted_batch["inputs"]["clean_mix"] = adapted_batch["inputs"]["clean_mix"][:, [1, 0], :]
-                adapted_batch["inputs"]["isolated_trigger"] = adapted_batch["inputs"]["isolated_trigger"][:, [1, 0], :]
+                adapted_batch["clean_mix"] = adapted_batch["clean_mix"][:, [1, 0], :]
+                adapted_batch["isolated_trigger"] = adapted_batch["isolated_trigger"][:, [1, 0], :]
 
                 yield adapted_batch
 
