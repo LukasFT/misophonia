@@ -1,6 +1,63 @@
 # Misophonia ANC dataset and model
 
-Abstract:
+## Examples
+
+The following examples illustrate the varied performance of the model.
+
+### Suppressing plastic crumpling from an electric guitar sound
+
+**SI-SNRi: 23.18 dB**
+
+**Input mixture**
+
+https://github.com/user-attachments/assets/4094e97a-61a9-4391-a3c6-3981bd80db49
+
+**Ground-truth clean mixture**
+
+https://github.com/user-attachments/assets/b22e019d-9de5-4be6-a330-43c6c94bd95c
+
+**Model output**
+
+https://github.com/user-attachments/assets/1955f116-b075-42a0-b032-ba635de53b12
+
+---
+
+### Suppressing human breathing from a trumpet sound
+
+**SI-SNRi: 10.18 dB**
+
+**Input mixture**
+
+https://github.com/user-attachments/assets/f8604f02-3978-4aa5-b390-a657194797b8
+
+**Ground-truth clean mixture**
+
+https://github.com/user-attachments/assets/5ec6416d-8972-42f9-9277-0e57c79e2a85
+
+**Model output**
+
+https://github.com/user-attachments/assets/525766e7-faee-4395-b882-085458bb3949
+
+---
+
+### Suppressing water drops from skateboard and clock sounds
+
+**SI-SNRi: -4.63 dB**
+
+**Input mixture**
+
+https://github.com/user-attachments/assets/842bef87-defa-449c-bb33-3085c9666173
+
+**Ground-truth clean mixture**
+
+https://github.com/user-attachments/assets/a1c2570e-69fd-4ec7-9d6c-b6a1f65e4328
+
+**Model output**
+
+https://github.com/user-attachments/assets/3e307024-3b61-424a-a020-cccb2f5c2cd1
+
+
+### Abstract:
 
 >Misophonia is a condition in which specific everyday sounds, such as chewing, breathing, and typing, provoke strong negative emotional and physiological reactions. Although these trigger sounds can substantially impair daily functioning, assistive technologies tailored to misophonia remain limited. Selective Active Noise Control (ANC) offers a promising approach by suppressing only unwanted trigger sounds while preserving the surrounding auditory environment. However, existing selective ANC systems have not been adapted to misophonia.
 >
