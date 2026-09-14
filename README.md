@@ -6,6 +6,8 @@ The following examples illustrate the varied performance of the model.
 
 ### Suppressing plastic crumpling from an electric guitar sound
 
+In this example the electric guitar sound is well-preserved. Faint artifacts from the plastic crumpling remain but are largely unrecognizable.
+
 **SI-SNRi: 23.18 dB**
 
 **Input mixture**
@@ -24,6 +26,8 @@ https://github.com/user-attachments/assets/1955f116-b075-42a0-b032-ba635de53b12
 
 ### Suppressing human breathing from a trumpet sound
 
+In this example the breathing sounds are suppressed, but noticeable distortion is applied to the trumpet sound.
+
 **SI-SNRi: 10.18 dB**
 
 **Input mixture**
@@ -41,6 +45,8 @@ https://github.com/user-attachments/assets/525766e7-faee-4395-b882-085458bb3949
 ---
 
 ### Suppressing water drops from skateboard and clock sounds
+
+In this example the model mistakes confuses the water drops with the ticking of the clock and suppresses the clock sounds and preserving the water drops.
 
 **SI-SNRi: -4.63 dB**
 
