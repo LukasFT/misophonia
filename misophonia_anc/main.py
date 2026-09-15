@@ -828,10 +828,27 @@ def sample_level_model_comparison(
     effect_size = z_score / np.sqrt(len(non_zero)) if len(non_zero) > 0 else 0
 
     median_delta = np.median(differences)
+
+    # Bootstrap CI for median delta
+    bootstrap_deltas = []
+    n_bootstrap = 1000
+    rng = np.random.default_rng()
+    for _ in range(n_bootstrap):
+        sample_indices = rng.choice(len(differences), size=len(differences), replace=True)
+        bootstrap_sample = differences[sample_indices]
+        bootstrap_deltas.append(np.median(bootstrap_sample))
+
+    lower = np.percentile(bootstrap_deltas, 2.5)
+    upper = np.percentile(bootstrap_deltas, 97.5)
+
     eliot.log_message(
         (
             f"Paired Wilcoxon Signed-Rank Test: t={t_stat:.6f}, p={p_value:.6g}, effect_size={effect_size:.6f}, median_delta_si_snri={median_delta:.6f}, n={len(common_ids)}"
         ),
+        level="info",
+    )
+    eliot.log_message(
+        (f"95% CI for median delta SI-SNRi: [{lower:.6f}, {upper:.6f}]"),
         level="info",
     )
 
