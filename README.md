@@ -30,21 +30,21 @@ In this example the throat clearing is almost entirely removed, while the drawer
 
 **Input mixture**
 
-<!-- TODO: upload audio_examples_wav/sample_000002704_mix.wav via the GitHub editor and replace this line with the generated link -->
+https://github.com/user-attachments/assets/971f7c40-f643-4ab5-88e8-5bea59f73f81
 
 **Ground-truth clean mixture**
 
-<!-- TODO: upload audio_examples_wav/sample_000002704_clean_mix.wav via the GitHub editor and replace this line with the generated link -->
+https://github.com/user-attachments/assets/9532eee4-33c4-4551-ba65-26c07cccc8e7
 
 **Model output**
 
-<!-- TODO: upload audio_examples_wav/sample_000002704_x.wav via the GitHub editor and replace this line with the generated link -->
+https://github.com/user-attachments/assets/d32e8db7-93be-4431-a4db-b7878d264b31
 
 ---
 
 ### Suppressing human breathing from zipper and wind chime sounds
 
-In this example the zipper sounds are preserved, but much of the breathing remains in the model output, particularly between 1 and 2 seconds. This example is discussed on p. 67 of the [thesis](Misophonia_Thesis.pdf#page=67).
+In this example much of the breathing remains in the model output. Although the background sound is largely intact, noticeable distortion appears. This example is referred to on p. 67 of the [thesis](Misophonia_Thesis.pdf#page=67).
 
 **SI-SNRi: 2.36 dB**
 
@@ -52,15 +52,15 @@ In this example the zipper sounds are preserved, but much of the breathing remai
 
 **Input mixture**
 
-<!-- TODO: upload audio_examples_wav/sample_000002726_mix.wav via the GitHub editor and replace this line with the generated link -->
+https://github.com/user-attachments/assets/63eacb28-4e40-40b7-a932-47964eca6ab2
 
 **Ground-truth clean mixture**
 
-<!-- TODO: upload audio_examples_wav/sample_000002726_clean_mix.wav via the GitHub editor and replace this line with the generated link -->
+https://github.com/user-attachments/assets/a111c691-0b19-4149-bb54-624f17023964
 
 **Model output**
 
-<!-- TODO: upload audio_examples_wav/sample_000002726_x.wav via the GitHub editor and replace this line with the generated link -->
+https://github.com/user-attachments/assets/785e861a-a0c9-48bb-94ef-77dab1dbc049
 
 <!-- Previous examples, commented out:
 
