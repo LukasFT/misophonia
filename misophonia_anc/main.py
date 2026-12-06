@@ -21,7 +21,9 @@ from misophonia_dataset.interface import get_data_dir
 from misophonia_dataset.main import get_dataset_from_name
 from misophonia_dataset.misophonia_dataset import GeneratedMisophoniaDataset, PremadeMisophoniaDataset
 
+from . import benchmarks
 from ._utils import (
+    SAMPLE_RATE,
     CustomMlFlowLogger,
     MisophoniaANCConfig,
     get_allocated_cpus,
@@ -29,12 +31,15 @@ from ._utils import (
     log_dataset_config_diffs,
     make_dataloader,
     make_train_data_loader_factory,
+    model_size,
     perform_eval,
     plot_average_spectogram_background,
     plot_average_spectrogram_by_trigger_category,
     prepare_dir_or_file,
     preprocess_to_webdataset_pt,
     print_mem,
+    to_stereo_batch,
+    to_stereo_output,
 )
 from .model import MisophoniaANCNet
 from .train import get_loss_fn_from_name, train_model
@@ -824,6 +829,588 @@ def sample_level_model_comparison(
         (f"Paired Wilcoxon Signed-Rank Test: t={t_stat:.6f}, p={p_value:.6g}, n={len(common_ids)}"),
         level="info",
     )
+
+
+@app.command()
+def dnsmos(
+    name: Annotated[str, typer.Argument(..., help="Name of model directory.")],
+    *,
+    split: Annotated[str, typer.Option(..., help="Dataset split to evaluate.")] = "test",
+    checkpoint: Annotated[str, typer.Option(..., help="Name of model checkpoint file to load.")] = "best_weights.pt",
+    ema: Annotated[bool, typer.Option(..., help="Evaluate the EMA weights stored in the checkpoint.")] = False,
+    pred_name: Annotated[
+        str | None,
+        typer.Option(
+            ...,
+            help="Model output to score (e.g. 'x', 'x_simple'). Defaults to 'x' for clean_mix models and 'x_simple' otherwise.",
+        ),
+    ] = None,
+    speech_filter: Annotated[
+        str,
+        typer.Option(
+            ...,
+            help="Which samples to score: 'only' = all backgrounds are speech; "
+            "'any' = at least one background contains speech (other non-speech backgrounds allowed).",
+        ),
+    ] = "only",
+    personalized: Annotated[
+        bool, typer.Option(..., help="Use personalized DNSMOS (penalizes interfering speakers). Not recommended here.")
+    ] = False,
+    normalize: Annotated[
+        bool,
+        typer.Option(..., help="Loudness-normalize mix, model output and clean mix to --target-lufs before scoring."),
+    ] = True,
+    target_lufs: Annotated[
+        float, typer.Option(..., help="Integrated loudness (LUFS) every source is normalized to.")
+    ] = benchmarks.DNSMOS_TARGET_LUFS,
+    exclude_clipped: Annotated[
+        bool,
+        typer.Option(
+            ...,
+            help="Skip samples where any source exceeds full scale after normalization (keeps the comparison paired).",
+        ),
+    ] = False,
+    batch_size: Annotated[int | None, typer.Option(..., help="Batch size. Defaults to the model config.")] = None,
+    num_workers: Annotated[int, typer.Option(..., help="Number of data loading workers.")] = 2,
+    dnsmos_threads: Annotated[
+        int | None, typer.Option(..., help="onnxruntime CPU threads for DNSMOS. Defaults to onnxruntime default.")
+    ] = None,
+    limit_samples: Annotated[
+        int | None, typer.Option(..., help="Only look at this many samples (for testing).")
+    ] = None,
+    data_base_dir: Annotated[Path | None, typer.Option(..., help="Base directory to load preprocessed audio.")] = None,
+    overwrite: Annotated[bool, typer.Option(..., help="Whether to overwrite existing results files.")] = False,
+) -> None:
+    """
+    Compute DNSMOS (P.835 SIG/BAK/OVRL and P.808) on samples with speech in the background.
+
+    With --speech-filter only (default), samples are kept only if all their background labels are speech (see
+    benchmarks.SPEECH_BG_LABELS), since DNSMOS treats any non-speech sound as noise. With --speech-filter any, samples
+    are kept if at least one background contains speech (benchmarks.SPEECH_PRESENCE_LABELS); other non-speech
+    backgrounds then lower BAK for all sources. Speech babble does not count as speech in either mode. Besides the model output, the unprocessed mix (floor) and the clean mix
+    target (ceiling) are scored so the model's scores can be interpreted. Results are grouped into
+    all / trigger / control samples, and the number of samples used is reported for each group.
+
+    DNSMOS depends on level, so by default all three sources are loudness-normalized to the same --target-lufs (one
+    gain for both ears). Samples where a source exceeds full scale after normalization are counted, and skipped with
+    --exclude-clipped.
+    """
+    speech_filters = {"only": benchmarks.is_speech_only_background, "any": benchmarks.has_speech_background}
+    if speech_filter not in speech_filters:
+        raise typer.BadParameter(f"--speech-filter must be one of {list(speech_filters)}, got '{speech_filter}'.")
+    keep_sample = speech_filters[speech_filter]
+
+    model_dir = get_data_dir(dataset_name=name, base_dir=data_base_dir)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    config = MisophoniaANCConfig.from_yaml(model_dir / "config.yaml", defaults={"mlflow_experiment": name})
+
+    checkpoint_name = f"{'ema_' if ema else ''}{checkpoint.replace('.pt', '')}"
+    filename_prefix = f"{checkpoint_name}_{split}{f'_{limit_samples}samples' if limit_samples is not None else ''}"
+    filename_prefix += f"_dnsmos_speech_{speech_filter}"
+    if normalize:
+        filename_prefix += f"_norm{target_lufs:g}lufs{'_noclip' if exclude_clipped else ''}"
+    results_file = model_dir / "eval_results" / f"{filename_prefix}_results.json"
+    aggregated_results_file = model_dir / "eval_results" / f"{filename_prefix}_aggregated_results.json"
+    prepare_dir_or_file(results_file, overwrite=overwrite, is_dir=False)
+    prepare_dir_or_file(aggregated_results_file, overwrite=overwrite, is_dir=False)
+
+    model, model_metadata = MisophoniaANCNet.from_config(
+        config, checkpoint=model_dir / "checkpoints" / checkpoint, device=device
+    )
+    if ema:
+        if model_metadata.get("ema_model") is None:
+            raise ValueError(f"EMA model not found in checkpoint {checkpoint} for model {name}.")
+        model.load_state_dict(model_metadata["ema_model"].model.state_dict())
+    model.eval()
+
+    if pred_name is None:
+        pred_name = "x" if model.ground_truth_target == "clean_mix" else "x_simple"
+    eliot.log_message(
+        f"Scoring model output '{pred_name}' with DNSMOS "
+        f"({speech_filter=}, {personalized=}, {normalize=}, {target_lufs=}, {exclude_clipped=}).",
+        level="info",
+    )
+
+    dataset_split_dir = model_dir / "webdataset" / split
+    shards_split = tuple(dataset_split_dir.glob("data-*.tar"))
+    if len(shards_split) == 0:
+        raise FileNotFoundError(f"No data shards found for split {split} at {dataset_split_dir}.")
+    log_dataset_config_diffs(config, dataset_split_dir / "metadata.json", split)
+    split_loader = make_dataloader(
+        shards_split,
+        batch_size=batch_size if batch_size is not None else config.batch_size,
+        num_workers=num_workers,
+        include_metadata=True,
+        include_clean_mix=True,
+        include_isolated_trigger=False,
+        max_length=(
+            config.dataset_splits[split].generated_config.get("max_length")
+            if split in config.dataset_splits and config.dataset_splits[split].generated_config is not None
+            else None
+        ),
+        stereo_to_mono=config.stereo_to_mono,
+        limit=limit_samples,
+        drop_last=False,
+    )
+
+    n_seen = 0
+    n_any_speech = 0
+    n_speech_only = 0
+    n_clipped_samples = 0  # Samples where at least one source exceeds full scale after normalization
+    n_clipped_by_source = {"model": 0, "mix": 0, "clean_mix": 0}
+    rows = []
+    with torch.no_grad():
+        for batch in split_loader:
+            # With stereo_to_mono every sample appears once per channel, so look at every other metadata entry.
+            batch_metadata = batch["metadata"][::2] if config.stereo_to_mono else batch["metadata"]
+            keep = [keep_sample(m["bg_categories"]) for m in batch_metadata]
+            n_seen += len(batch_metadata)
+            n_any_speech += sum(benchmarks.has_speech_background(m["bg_categories"]) for m in batch_metadata)
+            n_speech_only += sum(benchmarks.is_speech_only_background(m["bg_categories"]) for m in batch_metadata)
+            if not any(keep):
+                continue  # Skip running the model when nothing in the batch qualifies
+
+            inputs = batch["inputs"]
+            inputs["mix"] = inputs["mix"].to(device)
+            inputs["label_vector"] = inputs["label_vector"].to(device)
+            inputs["is_control"] = inputs["is_control"].to(device)
+            output = model(inputs)
+            if config.stereo_to_mono:
+                batch = to_stereo_batch(batch)
+                output = to_stereo_output(output)
+            if pred_name not in output:
+                raise ValueError(f"Model output '{pred_name}' not found. Available outputs: {list(output)}")
+
+            for i, keep_i in enumerate(keep):
+                if not keep_i:
+                    continue
+                metadata = batch["metadata"][i]
+                sample_rate = metadata.get("sample_rate", SAMPLE_RATE)
+                valid_len = int(batch["audio_lens"][i].item())
+                audio = {
+                    "model": output[pred_name][i, :, :valid_len],
+                    "mix": batch["inputs"]["mix"][i, :, :valid_len],
+                    "clean_mix": batch["clean_mix"][i, :, :valid_len],
+                }
+                levels = None
+                if normalize:
+                    levels = {}
+                    for source, wav in audio.items():
+                        audio[source], levels[source] = benchmarks.loudness_normalize(wav, sample_rate, target_lufs)
+                    clipped_sources = [source for source, level in levels.items() if level["clipped"]]
+                    for source in clipped_sources:
+                        n_clipped_by_source[source] += 1
+                    if clipped_sources:
+                        n_clipped_samples += 1
+                        if exclude_clipped:
+                            continue
+                scores = {
+                    source: benchmarks.compute_dnsmos(
+                        wav, sample_rate, personalized=personalized, num_threads=dnsmos_threads
+                    )
+                    for source, wav in audio.items()
+                }
+                rows.append(
+                    {
+                        "idx": batch["idxs"][i],
+                        "uuid": metadata.get("uuid"),
+                        "fg_categories": metadata.get("fg_categories"),
+                        "bg_categories": metadata.get("bg_categories"),
+                        "is_trigger": bool(metadata.get("is_trigger")),
+                        "sample_length": valid_len,
+                        "scores": scores,
+                        "levels": levels,
+                    }
+                )
+            eliot.log_message(f"DNSMOS: {len(rows)} samples scored out of {n_seen} seen.", level="debug")
+
+    with results_file.open("w") as f:
+        json.dump(rows, f)
+
+    aggregated = {
+        "model_name": name,
+        "checkpoint": checkpoint,
+        "ema": ema,
+        "split": split,
+        "pred_name": pred_name,
+        "personalized": personalized,
+        "git_sha": get_git_sha(),
+        "timestamp": datetime.now().isoformat(),
+        "speech_filter": speech_filter,
+        "speech_only_labels": sorted(benchmarks.SPEECH_BG_LABELS),
+        "speech_presence_labels": sorted(benchmarks.SPEECH_PRESENCE_LABELS),
+        "n_samples_in_split_seen": n_seen,
+        "n_samples_with_any_speech_background": n_any_speech,
+        "n_samples_speech_only_background": n_speech_only,
+        "normalize": normalize,
+        "target_lufs": target_lufs if normalize else None,
+        "exclude_clipped": exclude_clipped,
+        "n_samples_clipped_after_normalization": n_clipped_samples if normalize else None,
+        "n_clipped_after_normalization_by_source": n_clipped_by_source if normalize else None,
+        "n_samples_used_for_dnsmos": len(rows),
+        "sources": {
+            "model": f"model output '{pred_name}'",
+            "mix": "unprocessed input mix (floor)",
+            "clean_mix": "ground truth: mix without the trigger (ceiling)",
+        },
+        "results": benchmarks.aggregate_dnsmos(rows, sources=("model", "mix", "clean_mix"), reference_sources=("mix",))
+        if len(rows) > 0
+        else None,
+    }
+    with aggregated_results_file.open("w") as f:
+        json.dump(aggregated, f, indent=4)
+
+    eliot.log_message(
+        f"DNSMOS computed on {len(rows)} samples with --speech-filter {speech_filter} "
+        f"(of {n_seen} {split} samples: {n_any_speech} contain any speech background, "
+        f"{n_speech_only} have speech-only backgrounds).",
+        level="info",
+    )
+    if normalize and n_clipped_samples > 0:
+        eliot.log_message(
+            f"{n_clipped_samples} speech samples exceed full scale after normalizing to {target_lufs} LUFS "
+            f"(by source: {n_clipped_by_source}); "
+            + ("they were excluded." if exclude_clipped else "they are included; use --exclude-clipped to skip them."),
+            level="warning",
+        )
+    if len(rows) > 0:
+        for group in ("all", "trigger", "control"):
+            group_res = aggregated["results"][group]
+            if group_res["n_samples"] == 0:
+                continue
+            summary = ", ".join(
+                f"{source}: SIG={group_res[source]['sig']['mean']:.3f} BAK={group_res[source]['bak']['mean']:.3f}"
+                for source in ("model", "mix", "clean_mix")
+            )
+            eliot.log_message(f"[{group}, n={group_res['n_samples']}] {summary}", level="info")
+    else:
+        eliot.log_message(f"No samples matched --speech-filter {speech_filter}.", level="warning")
+    eliot.log_message(f"Saved DNSMOS results to {results_file} and {aggregated_results_file}", level="info")
+
+
+@app.command()
+def export_samples(
+    name: Annotated[str, typer.Argument(..., help="Name of model directory.")],
+    *,
+    keys: Annotated[
+        list[str],
+        typer.Option(..., "--key", help="Sample key (the 'idx' in the eval results file, e.g. 000002704). Repeatable."),
+    ],
+    split: Annotated[str, typer.Option(..., help="Dataset split the samples belong to.")] = "test",
+    checkpoint: Annotated[str, typer.Option(..., help="Name of model checkpoint file to load.")] = "best_weights.pt",
+    ema: Annotated[bool, typer.Option(..., help="Use the EMA weights stored in the checkpoint.")] = False,
+    audio_format: Annotated[str, typer.Option(..., help="Audio file format: 'flac' or 'wav'.")] = "flac",
+    data_base_dir: Annotated[Path | None, typer.Option(..., help="Base directory to load preprocessed audio.")] = None,
+    overwrite: Annotated[bool, typer.Option(..., help="Whether to overwrite existing exported files.")] = False,
+) -> None:
+    """
+    Export the mix, clean mix, isolated trigger and model output(s) of specific samples without a full evaluation.
+
+    Scans the split's shards for the given keys (only matching samples are decoded), runs the model on those samples
+    only, saves the audio, and recomputes SI-SNRi so it can be checked against the evaluation results file.
+    """
+    import soundfile as sf
+    import webdataset as wds
+
+    from ._utils import calculate_default_metrics, make_custom_collate_fn
+
+    if audio_format not in ("flac", "wav"):
+        raise typer.BadParameter(f"--audio-format must be 'flac' or 'wav', got '{audio_format}'.")
+    wanted = {key.zfill(9) for key in keys}
+
+    model_dir = get_data_dir(dataset_name=name, base_dir=data_base_dir)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    config = MisophoniaANCConfig.from_yaml(model_dir / "config.yaml", defaults={"mlflow_experiment": name})
+
+    checkpoint_name = f"{'ema_' if ema else ''}{checkpoint.replace('.pt', '')}"
+    out_dir = model_dir / "samples" / "exported" / checkpoint_name / split
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    model, model_metadata = MisophoniaANCNet.from_config(
+        config, checkpoint=model_dir / "checkpoints" / checkpoint, device=device
+    )
+    if ema:
+        if model_metadata.get("ema_model") is None:
+            raise ValueError(f"EMA model not found in checkpoint {checkpoint} for model {name}.")
+        model.load_state_dict(model_metadata["ema_model"].model.state_dict())
+    model.eval()
+
+    shards = sorted(str(p) for p in (model_dir / "webdataset" / split).glob("data-*.tar"))
+    if len(shards) == 0:
+        raise FileNotFoundError(f"No data shards found for split {split} at {model_dir / 'webdataset' / split}.")
+    eliot.log_message(f"Scanning {len(shards)} shards of split {split} for keys {sorted(wanted)}...", level="info")
+    data = (
+        wds.WebDataset(shards, shardshuffle=False, empty_check=False)
+        .select(lambda sample: sample["__key__"] in wanted)  # Filter before decoding the audio
+        .decode("torch")
+        .batched(
+            1,
+            collation_fn=make_custom_collate_fn(
+                include_metadata=True,
+                include_isolated_trigger=True,
+                include_clean_mix=True,
+                max_length=(
+                    config.dataset_splits[split].generated_config.get("max_length")
+                    if split in config.dataset_splits and config.dataset_splits[split].generated_config is not None
+                    else None
+                ),
+                stereo_to_mono=config.stereo_to_mono,
+            ),
+            partial=True,
+        )
+    )
+
+    def _write(audio: torch.Tensor, path: Path, sample_rate: int) -> None:
+        prepare_dir_or_file(path, overwrite=overwrite, is_dir=False)
+        sf.write(path, audio.detach().cpu().float().numpy().T, samplerate=sample_rate, subtype="PCM_24")
+
+    exported = []
+    with torch.no_grad():
+        for batch in data:
+            inputs = batch["inputs"]
+            inputs["mix"] = inputs["mix"].to(device)
+            inputs["label_vector"] = inputs["label_vector"].to(device)
+            inputs["is_control"] = inputs["is_control"].to(device)
+            output = model(inputs)
+            if config.stereo_to_mono:
+                batch = to_stereo_batch(batch)
+                output = to_stereo_output(output)
+
+            key = batch["idxs"][0]
+            metadata = batch["metadata"][0]
+            sample_rate = metadata.get("sample_rate", SAMPLE_RATE)
+            valid_len = int(batch["audio_lens"][0].item())
+            mix = batch["inputs"]["mix"][0, :, :valid_len].cpu()
+            clean_mix = batch["clean_mix"][0, :, :valid_len]
+            isolated_trigger = batch["isolated_trigger"][0, :, :valid_len]
+            target = clean_mix if model.ground_truth_target == "clean_mix" else isolated_trigger
+
+            files = {}
+            for source, audio in (("mix", mix), ("clean_mix", clean_mix), ("isolated_trigger", isolated_trigger)):
+                path = out_dir / f"sample_{key}_{source}.{audio_format}"
+                _write(audio, path, sample_rate)
+                files[source] = path.name
+
+            metrics = {}
+            for pred_name, pred in output.items():
+                pred_i = pred[0, :, :valid_len].cpu()
+                path = out_dir / f"sample_{key}_{pred_name}.{audio_format}"
+                _write(pred_i, path, sample_rate)
+                files[pred_name] = path.name
+                # Same target as in perform_eval: un-subtracted 'x' of isolated_trigger models vs isolated trigger
+                pred_target = target if pred_name == "x" else clean_mix
+                precomputed = metadata.get(
+                    "mix_vs_isolated_trigger_metrics"
+                    if pred_name == "x" and model.ground_truth_target == "isolated_trigger"
+                    else "mix_vs_clean_mix_metrics"
+                )
+                metrics[pred_name] = {
+                    # As in perform_eval: improvement relative to the precomputed mix metrics, if available
+                    "si_snr_improvement": calculate_default_metrics(
+                        pred_i, pred_target, mix=mix if precomputed is None else None, mix_metrics=precomputed
+                    )["si_snr_improvement"],
+                    # Recomputed from the decoded mix (may differ marginally due to 24-bit FLAC storage)
+                    "si_snr_improvement_recomputed_mix": calculate_default_metrics(pred_i, pred_target, mix=mix)[
+                        "si_snr_improvement"
+                    ],
+                }
+
+            exported.append(
+                {
+                    "idx": key,
+                    "fg_categories": metadata.get("fg_categories"),
+                    "bg_categories": metadata.get("bg_categories"),
+                    "is_trigger": metadata.get("is_trigger"),
+                    "sample_rate": sample_rate,
+                    "sample_length": valid_len,
+                    "files": files,
+                    "metrics": metrics,
+                }
+            )
+            si_snri = ", ".join(f"{p}: {m['si_snr_improvement']:.2f} dB" for p, m in metrics.items())
+            eliot.log_message(
+                f"Exported {key} (fg={metadata.get('fg_categories')}, bg={metadata.get('bg_categories')}): "
+                f"SI-SNRi {si_snri}",
+                level="info",
+            )
+            if len(exported) == len(wanted):
+                break  # Found everything; no need to scan the remaining shards
+
+    missing = wanted - {e["idx"] for e in exported}
+    if missing:
+        eliot.log_message(f"Keys not found in split {split}: {sorted(missing)}", level="error")
+
+    summary_file = out_dir / f"export_{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    with summary_file.open("w") as f:
+        json.dump(
+            {
+                "model_name": name,
+                "checkpoint": checkpoint,
+                "ema": ema,
+                "split": split,
+                "git_sha": get_git_sha(),
+                "samples": exported,
+                "missing_keys": sorted(missing),
+            },
+            f,
+            indent=4,
+        )
+    eliot.log_message(
+        f"Saved {len(exported)} exported samples to {out_dir} (summary: {summary_file.name})", level="info"
+    )
+
+
+@app.command()
+def complexity(
+    name: Annotated[str, typer.Argument(..., help="Name of model directory.")],
+    *,
+    checkpoint: Annotated[
+        str, typer.Option(..., help="Name of model checkpoint file to load. 'init' for a random model.")
+    ] = "best_weights.pt",
+    seconds: Annotated[float, typer.Option(..., help="Length of the offline (whole-clip) input in seconds.")] = 1.0,
+    threads: Annotated[int, typer.Option(..., help="Number of CPU threads used by torch.")] = 1,
+    warm_up: Annotated[int, typer.Option(..., help="Number of warm-up forward passes before timing.")] = 10,
+    repeats: Annotated[int, typer.Option(..., help="Number of timed forward passes.")] = 100,
+    include_subtraction: Annotated[
+        bool, typer.Option(..., help="Include registered subtraction methods (from config) in the measurement.")
+    ] = False,
+    data_base_dir: Annotated[Path | None, typer.Option(..., help="Base directory to load preprocessed audio.")] = None,
+    overwrite: Annotated[bool, typer.Option(..., help="Whether to overwrite an existing results file.")] = False,
+) -> None:
+    """
+    Measure model complexity (FLOPs, GMACs, parameters) and CPU latency.
+
+    Runs on CPU only. Reports two settings:
+      - offline: one forward pass over `seconds` of audio.
+      - streaming: one forward pass over a single chunk of dec_chunk_size * L samples (+ lookahead) with context
+        buffers, i.e. how the model would run on a device. Per-second numbers are scaled from one chunk.
+    FLOPs count matmul/conv/attention ops (1 MAC = 2 FLOPs), excluding element-wise ops.
+    """
+    model_dir = get_data_dir(dataset_name=name, base_dir=data_base_dir)
+    config = MisophoniaANCConfig.from_yaml(model_dir / "config.yaml", defaults={"mlflow_experiment": name})
+    device = torch.device("cpu")
+    torch.set_num_threads(threads)
+
+    checkpoint_name = checkpoint.replace(".pt", "")
+    results_file = model_dir / "eval_results" / f"{checkpoint_name}_complexity.json"
+    prepare_dir_or_file(results_file, overwrite=overwrite, is_dir=False)
+
+    checkpoint_file = None if checkpoint == "init" else model_dir / "checkpoints" / checkpoint
+    model, _ = MisophoniaANCNet.from_config(config, checkpoint=checkpoint_file, device=device)
+    model.eval()
+    if not include_subtraction:
+        model._subtraction_methods = {}  # Only measure the network itself
+
+    hp = model.hyperparameters
+    channels = hp["audio_channels"]
+    sample_rate = SAMPLE_RATE
+    # A mono model applied to binaural audio has to run once per ear.
+    runs_per_binaural_input = 2 if (channels == 1 and config.stereo_to_mono) else 1
+
+    label_vector = torch.zeros(1, hp["label_len"])
+    label_vector[0, 0] = 1.0
+
+    def _inputs(num_samples: int) -> dict[str, torch.Tensor]:
+        return {
+            "mix": 0.1 * torch.randn(1, channels, num_samples),
+            "label_vector": label_vector,
+            "is_control": torch.zeros(1),
+        }
+
+    # Offline: whole clip
+    offline_samples = int(round(seconds * sample_rate))
+    offline_inputs = _inputs(offline_samples)
+    offline_flops, offline_per_module = benchmarks.count_flops(model, (offline_inputs,))
+    offline_latency = benchmarks.time_forward(lambda: model(offline_inputs), warm_up=warm_up, repeats=repeats)
+
+    # Streaming: one chunk with context buffers (as in Semantic Hearing's streaming inference)
+    chunk_samples = hp["dec_chunk_size"] * hp["L"]
+    lookahead_samples = 2 * hp["L"] if hp["lookahead"] else 0
+    stream_inputs = _inputs(chunk_samples + lookahead_samples)
+    buffers = list(model.init_buffers(1, device))
+
+    def _stream_step() -> torch.Tensor:
+        out, *new_buffers = model(
+            stream_inputs, init_enc_buf=buffers[0], init_dec_buf=buffers[1], init_out_buf=buffers[2], pad=False
+        )
+        buffers[:] = new_buffers
+        return out["x"]
+
+    with torch.no_grad():
+        stream_out_samples = int(_stream_step().shape[-1])
+    buffers[:] = list(model.init_buffers(1, device))
+    stream_flops, stream_per_module = benchmarks.count_flops(
+        model,
+        (stream_inputs,),
+        {"init_enc_buf": buffers[0], "init_dec_buf": buffers[1], "init_out_buf": buffers[2], "pad": False},
+    )
+    buffers[:] = list(model.init_buffers(1, device))
+    stream_latency = benchmarks.time_forward(_stream_step, warm_up=warm_up, repeats=repeats)
+    chunk_ms = chunk_samples / sample_rate * 1000
+    chunks_per_second = sample_rate / chunk_samples
+
+    def _per_second(flops: float, scale: float) -> dict[str, float]:
+        flops_per_s = flops * scale * runs_per_binaural_input
+        return {"gflops_per_s": flops_per_s / 1e9, "gmacs_per_s": flops_per_s / 2 / 1e9}
+
+    results = {
+        "model_name": name,
+        "checkpoint": checkpoint,
+        "git_sha": get_git_sha(),
+        "timestamp": datetime.now().isoformat(),
+        "hardware": {
+            "device": "cpu",
+            "cpu": benchmarks.cpu_name(),
+            "torch_threads": threads,
+            "torch_version": torch.__version__,
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        },
+        "model": {
+            "params_millions": model_size(model),
+            "hyperparameters": hp,
+            "sample_rate": sample_rate,
+            "audio_channels": channels,
+            "runs_per_binaural_input": runs_per_binaural_input,
+            "subtraction_included": include_subtraction,
+        },
+        "flop_counting_note": "torch.utils.flop_counter.FlopCounterMode; matmul/conv/attention only; 1 MAC = 2 FLOPs.",
+        "offline": {
+            "input_seconds": offline_samples / sample_rate,
+            "flops": offline_flops,
+            "gflops": offline_flops / 1e9,
+            "gmacs": offline_flops / 2 / 1e9,
+            **_per_second(offline_flops, sample_rate / offline_samples),
+            "flops_per_module": offline_per_module,
+            "latency": offline_latency,
+            "real_time_factor": offline_latency["median_ms"] * runs_per_binaural_input / (seconds * 1000),
+        },
+        "streaming": {
+            "chunk_samples": chunk_samples,
+            "lookahead_samples": lookahead_samples,
+            "output_samples_per_chunk": stream_out_samples,
+            "chunk_ms": chunk_ms,
+            "algorithmic_latency_ms": (chunk_samples + lookahead_samples) / sample_rate * 1000,
+            "flops_per_chunk": stream_flops,
+            "gmacs_per_chunk": stream_flops / 2 / 1e9,
+            **_per_second(stream_flops, chunks_per_second),
+            "flops_per_module": stream_per_module,
+            "latency_per_chunk": stream_latency,
+            "real_time_factor": stream_latency["median_ms"] * runs_per_binaural_input / chunk_ms,
+        },
+    }
+    with results_file.open("w") as f:
+        json.dump(results, f, indent=4)
+
+    eliot.log_message(
+        f"Complexity of {name} ({checkpoint}) on {results['hardware']['cpu']} with {threads} thread(s): "
+        f"params={results['model']['params_millions']:.3f}M | "
+        f"offline: {results['offline']['gmacs_per_s']:.3f} GMAC/s, {results['offline']['gflops_per_s']:.3f} GFLOP/s, "
+        f"RTF={results['offline']['real_time_factor']:.3f} | "
+        f"streaming: {results['streaming']['gmacs_per_s']:.3f} GMAC/s, {results['streaming']['gflops_per_s']:.3f} GFLOP/s, "
+        f"{stream_latency['median_ms']:.2f} ms per {chunk_ms:.2f} ms chunk, RTF={results['streaming']['real_time_factor']:.3f}",
+        level="info",
+    )
+    eliot.log_message(f"Saved complexity results to {results_file}", level="info")
 
 
 if __name__ == "__main__":
