@@ -858,9 +858,7 @@ def dnsmos(
     ] = False,
     normalize: Annotated[
         bool,
-        typer.Option(
-            ..., help="Loudness-normalize mix, model output and clean mix to --target-lufs before scoring."
-        ),
+        typer.Option(..., help="Loudness-normalize mix, model output and clean mix to --target-lufs before scoring."),
     ] = True,
     target_lufs: Annotated[
         float, typer.Option(..., help="Integrated loudness (LUFS) every source is normalized to.")
@@ -1088,6 +1086,178 @@ def dnsmos(
     else:
         eliot.log_message(f"No samples matched --speech-filter {speech_filter}.", level="warning")
     eliot.log_message(f"Saved DNSMOS results to {results_file} and {aggregated_results_file}", level="info")
+
+
+@app.command()
+def export_samples(
+    name: Annotated[str, typer.Argument(..., help="Name of model directory.")],
+    *,
+    keys: Annotated[
+        list[str],
+        typer.Option(..., "--key", help="Sample key (the 'idx' in the eval results file, e.g. 000002704). Repeatable."),
+    ],
+    split: Annotated[str, typer.Option(..., help="Dataset split the samples belong to.")] = "test",
+    checkpoint: Annotated[str, typer.Option(..., help="Name of model checkpoint file to load.")] = "best_weights.pt",
+    ema: Annotated[bool, typer.Option(..., help="Use the EMA weights stored in the checkpoint.")] = False,
+    audio_format: Annotated[str, typer.Option(..., help="Audio file format: 'flac' or 'wav'.")] = "flac",
+    data_base_dir: Annotated[Path | None, typer.Option(..., help="Base directory to load preprocessed audio.")] = None,
+    overwrite: Annotated[bool, typer.Option(..., help="Whether to overwrite existing exported files.")] = False,
+) -> None:
+    """
+    Export the mix, clean mix, isolated trigger and model output(s) of specific samples without a full evaluation.
+
+    Scans the split's shards for the given keys (only matching samples are decoded), runs the model on those samples
+    only, saves the audio, and recomputes SI-SNRi so it can be checked against the evaluation results file.
+    """
+    import soundfile as sf
+    import webdataset as wds
+
+    from ._utils import calculate_default_metrics, make_custom_collate_fn
+
+    if audio_format not in ("flac", "wav"):
+        raise typer.BadParameter(f"--audio-format must be 'flac' or 'wav', got '{audio_format}'.")
+    wanted = {key.zfill(9) for key in keys}
+
+    model_dir = get_data_dir(dataset_name=name, base_dir=data_base_dir)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    config = MisophoniaANCConfig.from_yaml(model_dir / "config.yaml", defaults={"mlflow_experiment": name})
+
+    checkpoint_name = f"{'ema_' if ema else ''}{checkpoint.replace('.pt', '')}"
+    out_dir = model_dir / "samples" / "exported" / checkpoint_name / split
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    model, model_metadata = MisophoniaANCNet.from_config(
+        config, checkpoint=model_dir / "checkpoints" / checkpoint, device=device
+    )
+    if ema:
+        if model_metadata.get("ema_model") is None:
+            raise ValueError(f"EMA model not found in checkpoint {checkpoint} for model {name}.")
+        model.load_state_dict(model_metadata["ema_model"].model.state_dict())
+    model.eval()
+
+    shards = sorted(str(p) for p in (model_dir / "webdataset" / split).glob("data-*.tar"))
+    if len(shards) == 0:
+        raise FileNotFoundError(f"No data shards found for split {split} at {model_dir / 'webdataset' / split}.")
+    eliot.log_message(f"Scanning {len(shards)} shards of split {split} for keys {sorted(wanted)}...", level="info")
+    data = (
+        wds.WebDataset(shards, shardshuffle=False, empty_check=False)
+        .select(lambda sample: sample["__key__"] in wanted)  # Filter before decoding the audio
+        .decode("torch")
+        .batched(
+            1,
+            collation_fn=make_custom_collate_fn(
+                include_metadata=True,
+                include_isolated_trigger=True,
+                include_clean_mix=True,
+                max_length=(
+                    config.dataset_splits[split].generated_config.get("max_length")
+                    if split in config.dataset_splits and config.dataset_splits[split].generated_config is not None
+                    else None
+                ),
+                stereo_to_mono=config.stereo_to_mono,
+            ),
+            partial=True,
+        )
+    )
+
+    def _write(audio: torch.Tensor, path: Path, sample_rate: int) -> None:
+        prepare_dir_or_file(path, overwrite=overwrite, is_dir=False)
+        sf.write(path, audio.detach().cpu().float().numpy().T, samplerate=sample_rate, subtype="PCM_24")
+
+    exported = []
+    with torch.no_grad():
+        for batch in data:
+            inputs = batch["inputs"]
+            inputs["mix"] = inputs["mix"].to(device)
+            inputs["label_vector"] = inputs["label_vector"].to(device)
+            inputs["is_control"] = inputs["is_control"].to(device)
+            output = model(inputs)
+            if config.stereo_to_mono:
+                batch = to_stereo_batch(batch)
+                output = to_stereo_output(output)
+
+            key = batch["idxs"][0]
+            metadata = batch["metadata"][0]
+            sample_rate = metadata.get("sample_rate", SAMPLE_RATE)
+            valid_len = int(batch["audio_lens"][0].item())
+            mix = batch["inputs"]["mix"][0, :, :valid_len].cpu()
+            clean_mix = batch["clean_mix"][0, :, :valid_len]
+            isolated_trigger = batch["isolated_trigger"][0, :, :valid_len]
+            target = clean_mix if model.ground_truth_target == "clean_mix" else isolated_trigger
+
+            files = {}
+            for source, audio in (("mix", mix), ("clean_mix", clean_mix), ("isolated_trigger", isolated_trigger)):
+                path = out_dir / f"sample_{key}_{source}.{audio_format}"
+                _write(audio, path, sample_rate)
+                files[source] = path.name
+
+            metrics = {}
+            for pred_name, pred in output.items():
+                pred_i = pred[0, :, :valid_len].cpu()
+                path = out_dir / f"sample_{key}_{pred_name}.{audio_format}"
+                _write(pred_i, path, sample_rate)
+                files[pred_name] = path.name
+                # Same target as in perform_eval: un-subtracted 'x' of isolated_trigger models vs isolated trigger
+                pred_target = target if pred_name == "x" else clean_mix
+                precomputed = metadata.get(
+                    "mix_vs_isolated_trigger_metrics"
+                    if pred_name == "x" and model.ground_truth_target == "isolated_trigger"
+                    else "mix_vs_clean_mix_metrics"
+                )
+                metrics[pred_name] = {
+                    # As in perform_eval: improvement relative to the precomputed mix metrics, if available
+                    "si_snr_improvement": calculate_default_metrics(
+                        pred_i, pred_target, mix=mix if precomputed is None else None, mix_metrics=precomputed
+                    )["si_snr_improvement"],
+                    # Recomputed from the decoded mix (may differ marginally due to 24-bit FLAC storage)
+                    "si_snr_improvement_recomputed_mix": calculate_default_metrics(pred_i, pred_target, mix=mix)[
+                        "si_snr_improvement"
+                    ],
+                }
+
+            exported.append(
+                {
+                    "idx": key,
+                    "fg_categories": metadata.get("fg_categories"),
+                    "bg_categories": metadata.get("bg_categories"),
+                    "is_trigger": metadata.get("is_trigger"),
+                    "sample_rate": sample_rate,
+                    "sample_length": valid_len,
+                    "files": files,
+                    "metrics": metrics,
+                }
+            )
+            si_snri = ", ".join(f"{p}: {m['si_snr_improvement']:.2f} dB" for p, m in metrics.items())
+            eliot.log_message(
+                f"Exported {key} (fg={metadata.get('fg_categories')}, bg={metadata.get('bg_categories')}): "
+                f"SI-SNRi {si_snri}",
+                level="info",
+            )
+            if len(exported) == len(wanted):
+                break  # Found everything; no need to scan the remaining shards
+
+    missing = wanted - {e["idx"] for e in exported}
+    if missing:
+        eliot.log_message(f"Keys not found in split {split}: {sorted(missing)}", level="error")
+
+    summary_file = out_dir / f"export_{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    with summary_file.open("w") as f:
+        json.dump(
+            {
+                "model_name": name,
+                "checkpoint": checkpoint,
+                "ema": ema,
+                "split": split,
+                "git_sha": get_git_sha(),
+                "samples": exported,
+                "missing_keys": sorted(missing),
+            },
+            f,
+            indent=4,
+        )
+    eliot.log_message(
+        f"Saved {len(exported)} exported samples to {out_dir} (summary: {summary_file.name})", level="info"
+    )
 
 
 @app.command()
