@@ -20,6 +20,50 @@ Authors: Lukas Frimer Thorlander, Tonio Ermakoff.
 
 The following examples illustrate the varied performance of the model.
 
+### Suppressing throat clearing from a drawer closing sound
+
+In this example the throat clearing is almost entirely removed, while the drawer closing sound is preserved in both ears. This example is discussed on p. 39 of the [thesis](Misophonia_Thesis.pdf#page=39).
+
+**SI-SNRi: 19.71 dB**
+
+![Waveforms of the input mixture, ground-truth clean mixture and model output for the throat clearing example](media/good_example_waveform.png)
+
+**Input mixture**
+
+<!-- TODO: upload audio_examples_wav/sample_000002704_mix.wav via the GitHub editor and replace this line with the generated link -->
+
+**Ground-truth clean mixture**
+
+<!-- TODO: upload audio_examples_wav/sample_000002704_clean_mix.wav via the GitHub editor and replace this line with the generated link -->
+
+**Model output**
+
+<!-- TODO: upload audio_examples_wav/sample_000002704_x.wav via the GitHub editor and replace this line with the generated link -->
+
+---
+
+### Suppressing human breathing from zipper and wind chime sounds
+
+In this example the zipper sounds are preserved, but much of the breathing remains in the model output, particularly between 1 and 2 seconds. This example is discussed on p. 67 of the [thesis](Misophonia_Thesis.pdf#page=67).
+
+**SI-SNRi: 2.36 dB**
+
+![Waveforms of the input mixture, ground-truth clean mixture and model output for the human breathing example](media/bad_example_waveform.png)
+
+**Input mixture**
+
+<!-- TODO: upload audio_examples_wav/sample_000002726_mix.wav via the GitHub editor and replace this line with the generated link -->
+
+**Ground-truth clean mixture**
+
+<!-- TODO: upload audio_examples_wav/sample_000002726_clean_mix.wav via the GitHub editor and replace this line with the generated link -->
+
+**Model output**
+
+<!-- TODO: upload audio_examples_wav/sample_000002726_x.wav via the GitHub editor and replace this line with the generated link -->
+
+<!-- Previous examples, commented out:
+
 ### Suppressing plastic crumpling from an electric guitar sound
 
 In this example the electric guitar sound is well-preserved. Faint artifacts from the plastic crumpling remain but are largely unrecognizable.
@@ -78,6 +122,7 @@ https://github.com/user-attachments/assets/a1c2570e-69fd-4ec7-9d6c-b6a1f65e4328
 
 https://github.com/user-attachments/assets/3e307024-3b61-424a-a020-cccb2f5c2cd1
 
+-->
 
 ## Getting Started
 
