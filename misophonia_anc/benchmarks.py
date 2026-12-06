@@ -8,6 +8,9 @@ DNSMOS (P.835) is a non-intrusive estimate of human speech-quality ratings:
 It assumes the clip contains speech, so it is only meaningful on samples whose background is speech.
 In our task the target (clean mix) is the background, so the background speech is the "signal" and
 any residual trigger (or other non-speech background) counts as "noise".
+
+DNSMOS is level-dependent (rescaling a clip alone moves BAK and SIG), so mix, model output and clean mix are
+loudness-normalized to the same target (see `loudness_normalize`) before scoring.
 """
 
 import platform
@@ -36,6 +39,7 @@ SPEECH_BG_LABELS: frozenset[str] = frozenset(
 SPEECH_PRESENCE_LABELS: frozenset[str] = frozenset({"Speech", "Conversation", "Narration_and_monologue"})
 
 DNSMOS_FIELDS = ("p808", "sig", "bak", "ovrl")  # Order returned by torchmetrics
+DNSMOS_TARGET_LUFS = -48.0  # Common loudness every source is normalized to before DNSMOS
 
 
 def is_speech_only_background(bg_categories: Iterable[str]) -> bool:
@@ -54,6 +58,55 @@ def has_speech_background(bg_categories: Iterable[str]) -> bool:
     return len(set(bg_categories) & SPEECH_PRESENCE_LABELS) > 0
 
 
+def loudness_normalize(
+    audio: torch.Tensor, sample_rate: int, target_lufs: float = DNSMOS_TARGET_LUFS
+) -> tuple[torch.Tensor, dict[str, float | bool | None]]:
+    """
+    Scale a (possibly multichannel) clip to an integrated loudness of `target_lufs` (ITU-R BS.1770, via pyloudnorm).
+
+    Loudness is measured on all channels together and one gain is applied to every channel, so interaural level
+    differences are preserved. The audio is not clipped or limited: if the scaled peak exceeds full scale (|x| > 1)
+    the clip is only flagged, so callers can count or exclude such samples.
+
+    Args:
+        audio: [C, T] or [T] waveform. Padding must already be removed.
+        sample_rate: Sample rate of `audio`.
+        target_lufs: Target integrated loudness in LUFS.
+
+    Returns:
+        The scaled audio (same shape) and a dict with the measured loudness before scaling (None if the clip is
+        silent, in which case it is returned unchanged), the applied gain in dB, the peak after scaling and whether
+        that peak exceeds full scale.
+    """
+    import pyloudnorm
+
+    meter = pyloudnorm.Meter(sample_rate)
+
+    def measure(x: torch.Tensor) -> float:
+        data = x.numpy().T if x.ndim == 2 else x.numpy()  # pyloudnorm expects [T, C]
+        return meter.integrated_loudness(data.astype(np.float64))
+
+    audio = audio.detach().float().cpu()
+    loudness = measure(audio)
+    loudness_before = float(loudness) if np.isfinite(loudness) else None
+    gain_db = 0.0
+    # The -70 LUFS absolute gate makes the measurement level-dependent for very quiet clips (blocks gated out before
+    # scaling are counted after), so one scaling step can miss the target. Re-measure and correct a few times.
+    for _ in range(5):
+        if not np.isfinite(loudness) or abs(target_lufs - loudness) < 0.01:
+            break
+        gain_db += target_lufs - loudness
+        loudness = measure(audio * (10 ** (gain_db / 20)))
+    audio = audio * (10 ** (gain_db / 20))
+    peak = float(audio.abs().max())
+    return audio, {
+        "loudness_lufs_before": loudness_before,
+        "gain_db": float(gain_db),
+        "peak_after": peak,
+        "clipped": peak > 1.0,
+    }
+
+
 def compute_dnsmos(
     audio: torch.Tensor,
     sample_rate: int,
@@ -66,6 +119,7 @@ def compute_dnsmos(
 
     DNSMOS is defined for mono 16 kHz audio. Each channel is scored separately (torchmetrics resamples to 16 kHz
     internally and loops clips shorter than 9.01 s) and the scores are averaged over channels (ears).
+    The audio is scored at the level it is given: normalize it first (see `loudness_normalize`).
 
     Args:
         audio: [C, T] or [T] waveform. Padding must already be removed.

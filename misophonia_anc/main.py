@@ -856,6 +856,22 @@ def dnsmos(
     personalized: Annotated[
         bool, typer.Option(..., help="Use personalized DNSMOS (penalizes interfering speakers). Not recommended here.")
     ] = False,
+    normalize: Annotated[
+        bool,
+        typer.Option(
+            ..., help="Loudness-normalize mix, model output and clean mix to --target-lufs before scoring."
+        ),
+    ] = True,
+    target_lufs: Annotated[
+        float, typer.Option(..., help="Integrated loudness (LUFS) every source is normalized to.")
+    ] = benchmarks.DNSMOS_TARGET_LUFS,
+    exclude_clipped: Annotated[
+        bool,
+        typer.Option(
+            ...,
+            help="Skip samples where any source exceeds full scale after normalization (keeps the comparison paired).",
+        ),
+    ] = False,
     batch_size: Annotated[int | None, typer.Option(..., help="Batch size. Defaults to the model config.")] = None,
     num_workers: Annotated[int, typer.Option(..., help="Number of data loading workers.")] = 2,
     dnsmos_threads: Annotated[
@@ -876,6 +892,10 @@ def dnsmos(
     backgrounds then lower BAK for all sources. Speech babble does not count as speech in either mode. Besides the model output, the unprocessed mix (floor) and the clean mix
     target (ceiling) are scored so the model's scores can be interpreted. Results are grouped into
     all / trigger / control samples, and the number of samples used is reported for each group.
+
+    DNSMOS depends on level, so by default all three sources are loudness-normalized to the same --target-lufs (one
+    gain for both ears). Samples where a source exceeds full scale after normalization are counted, and skipped with
+    --exclude-clipped.
     """
     speech_filters = {"only": benchmarks.is_speech_only_background, "any": benchmarks.has_speech_background}
     if speech_filter not in speech_filters:
@@ -889,6 +909,8 @@ def dnsmos(
     checkpoint_name = f"{'ema_' if ema else ''}{checkpoint.replace('.pt', '')}"
     filename_prefix = f"{checkpoint_name}_{split}{f'_{limit_samples}samples' if limit_samples is not None else ''}"
     filename_prefix += f"_dnsmos_speech_{speech_filter}"
+    if normalize:
+        filename_prefix += f"_norm{target_lufs:g}lufs{'_noclip' if exclude_clipped else ''}"
     results_file = model_dir / "eval_results" / f"{filename_prefix}_results.json"
     aggregated_results_file = model_dir / "eval_results" / f"{filename_prefix}_aggregated_results.json"
     prepare_dir_or_file(results_file, overwrite=overwrite, is_dir=False)
@@ -906,7 +928,9 @@ def dnsmos(
     if pred_name is None:
         pred_name = "x" if model.ground_truth_target == "clean_mix" else "x_simple"
     eliot.log_message(
-        f"Scoring model output '{pred_name}' with DNSMOS ({speech_filter=}, {personalized=}).", level="info"
+        f"Scoring model output '{pred_name}' with DNSMOS "
+        f"({speech_filter=}, {personalized=}, {normalize=}, {target_lufs=}, {exclude_clipped=}).",
+        level="info",
     )
 
     dataset_split_dir = model_dir / "webdataset" / split
@@ -934,6 +958,8 @@ def dnsmos(
     n_seen = 0
     n_any_speech = 0
     n_speech_only = 0
+    n_clipped_samples = 0  # Samples where at least one source exceeds full scale after normalization
+    n_clipped_by_source = {"model": 0, "mix": 0, "clean_mix": 0}
     rows = []
     with torch.no_grad():
         for batch in split_loader:
@@ -968,6 +994,18 @@ def dnsmos(
                     "mix": batch["inputs"]["mix"][i, :, :valid_len],
                     "clean_mix": batch["clean_mix"][i, :, :valid_len],
                 }
+                levels = None
+                if normalize:
+                    levels = {}
+                    for source, wav in audio.items():
+                        audio[source], levels[source] = benchmarks.loudness_normalize(wav, sample_rate, target_lufs)
+                    clipped_sources = [source for source, level in levels.items() if level["clipped"]]
+                    for source in clipped_sources:
+                        n_clipped_by_source[source] += 1
+                    if clipped_sources:
+                        n_clipped_samples += 1
+                        if exclude_clipped:
+                            continue
                 scores = {
                     source: benchmarks.compute_dnsmos(
                         wav, sample_rate, personalized=personalized, num_threads=dnsmos_threads
@@ -983,6 +1021,7 @@ def dnsmos(
                         "is_trigger": bool(metadata.get("is_trigger")),
                         "sample_length": valid_len,
                         "scores": scores,
+                        "levels": levels,
                     }
                 )
             eliot.log_message(f"DNSMOS: {len(rows)} samples scored out of {n_seen} seen.", level="debug")
@@ -1005,6 +1044,11 @@ def dnsmos(
         "n_samples_in_split_seen": n_seen,
         "n_samples_with_any_speech_background": n_any_speech,
         "n_samples_speech_only_background": n_speech_only,
+        "normalize": normalize,
+        "target_lufs": target_lufs if normalize else None,
+        "exclude_clipped": exclude_clipped,
+        "n_samples_clipped_after_normalization": n_clipped_samples if normalize else None,
+        "n_clipped_after_normalization_by_source": n_clipped_by_source if normalize else None,
         "n_samples_used_for_dnsmos": len(rows),
         "sources": {
             "model": f"model output '{pred_name}'",
@@ -1024,6 +1068,13 @@ def dnsmos(
         f"{n_speech_only} have speech-only backgrounds).",
         level="info",
     )
+    if normalize and n_clipped_samples > 0:
+        eliot.log_message(
+            f"{n_clipped_samples} speech samples exceed full scale after normalizing to {target_lufs} LUFS "
+            f"(by source: {n_clipped_by_source}); "
+            + ("they were excluded." if exclude_clipped else "they are included; use --exclude-clipped to skip them."),
+            level="warning",
+        )
     if len(rows) > 0:
         for group in ("all", "trigger", "control"):
             group_res = aggregated["results"][group]
