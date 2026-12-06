@@ -1,0 +1,23 @@
+#!/bin/bash
+#SBATCH --job-name=anc_cli_cpu
+#SBATCH --output=out/anc_cli_cpu_%j.out
+#SBATCH --cpus-per-task=8
+#SBATCH --partition=scavenge
+#SBATCH --time=02:00:00
+#SBATCH --exclusive
+
+# CPU-only variant of anc_cli.job (no GPU requested), e.g. for the `complexity` command,
+# so that latency measurements approximate on-device (CPU) performance.
+# --exclusive avoids other jobs on the node disturbing the timings.
+
+bash jobs/setup.sh
+
+echo "Use nodename: $(hostname)"
+echo "Current directory: $(pwd)"
+echo "CPU info:"
+lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core|Socket|MHz" || true
+echo "Current time and date: $(date)"
+
+echo "*** Running: uv run --no-sync --frozen -m misophonia_anc.main $*"
+uv run --no-sync --frozen -m misophonia_anc.main "$@"
+echo "*** Finished ***"
