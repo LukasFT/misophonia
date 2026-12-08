@@ -28,6 +28,8 @@ In this example the throat clearing is almost entirely removed, while the drawer
 
 ![Waveforms of the input mixture, ground-truth clean mixture and model output for the throat clearing example](media/good_example_waveform.png)
 
+![Spectrograms of the input mixture, ground-truth clean mixture and model output for the throat clearing example](media/good_example_spectrogram.png)
+
 **Input mixture**
 
 https://github.com/user-attachments/assets/971f7c40-f643-4ab5-88e8-5bea59f73f81
@@ -49,6 +51,8 @@ In this example much of the breathing remains in the model output. Although the 
 **SI-SNRi: 2.36 dB**
 
 ![Waveforms of the input mixture, ground-truth clean mixture and model output for the human breathing example](media/bad_example_waveform.png)
+
+![Spectrograms of the input mixture, ground-truth clean mixture and model output for the human breathing example](media/bad_example_spectrogram.png)
 
 **Input mixture**
 
